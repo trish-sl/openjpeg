@@ -225,6 +225,11 @@ typedef struct opj_tcd_tilecomp {
 
     /* number of pixels */
     OPJ_SIZE_T numpix;
+
+    /* inverse DWT that follows the code-blocks by itself. Only used in opj_tcd_t1_decode() */
+    struct opj_dwt97_chain *dwt_chain;
+    /* whether it did, so that opj_tcd_dwt_decode() has nothing to do */
+    OPJ_BOOL dwt_done;
 } opj_tcd_tilecomp_t;
 
 
@@ -470,6 +475,10 @@ OPJ_BOOL opj_tcd_copy_tile_data(opj_tcd_t *p_tcd,
  *
  */
 OPJ_BOOL opj_alloc_tile_component_data(opj_tcd_tilecomp_t *l_tilec);
+
+/** The inverse irreversible MCT, if any, and the DC level shift of its components,
+for the rows p_first to p_end - 1. Only for opj_dwt97_decode_strips() */
+void opj_tcd_finish_rows(opj_tcd_t *p_tcd, OPJ_UINT32 p_first, OPJ_UINT32 p_end);
 
 /** Returns whether a sub-band is empty (i.e. whether it has a null area)
  * @param band Sub-band handle.

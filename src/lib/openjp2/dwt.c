@@ -4041,14 +4041,6 @@ static void opj_v8dwt_decode(opj_v8dwt_t* OPJ_RESTRICT dwt)
 #endif
 }
 
-typedef struct {
-    opj_v8dwt_t h;
-    OPJ_UINT32 rw;
-    OPJ_UINT32 w;
-    OPJ_FLOAT32 * OPJ_RESTRICT aj;
-    OPJ_UINT32 nb_rows;
-} opj_dwt97_decode_h_job_t;
-
 /* Write back NB_ELTS_V8 rows of rw samples from the interleaved buffer */
 static void opj_v8dwt_store_h(const opj_v8_t* OPJ_RESTRICT wavelet,
                               OPJ_FLOAT32* OPJ_RESTRICT aj,
@@ -4092,308 +4084,834 @@ static void opj_v8dwt_store_h(const opj_v8_t* OPJ_RESTRICT wavelet,
     }
 }
 
-static void opj_dwt97_decode_h_func(void* user_data, opj_tls_t* tls)
+/* Horizontal pass of nb_rows rows of rw samples */
+static void opj_dwt97_decode_h_rows(opj_v8dwt_t* h,
+                                    OPJ_FLOAT32* OPJ_RESTRICT aj,
+                                    OPJ_UINT32 rw, OPJ_UINT32 w,
+                                    OPJ_UINT32 nb_rows)
 {
-    OPJ_UINT32 j;
-    opj_dwt97_decode_h_job_t* job;
-    OPJ_FLOAT32 * OPJ_RESTRICT aj;
-    OPJ_UINT32 w;
-    (void)tls;
+    OPJ_UINT32 j, k, l;
 
-    job = (opj_dwt97_decode_h_job_t*)user_data;
-    w = job->w;
+    for (j = 0; j + (NB_ELTS_V8 - 1) < nb_rows; j += NB_ELTS_V8) {
+        opj_v8dwt_interleave_h(h, aj, w, NB_ELTS_V8);
+        opj_v8dwt_decode(h);
+        opj_v8dwt_store_h(h->wavelet, aj, rw, w);
 
-    assert((job->nb_rows % NB_ELTS_V8) == 0);
-
-    aj = job->aj;
-    for (j = 0; j + NB_ELTS_V8 <= job->nb_rows; j += NB_ELTS_V8) {
-        opj_v8dwt_interleave_h(&job->h, aj, job->w, NB_ELTS_V8);
-        opj_v8dwt_decode(&job->h);
-        opj_v8dwt_store_h(job->h.wavelet, aj, job->rw, w);
-
-        aj += w * NB_ELTS_V8;
+        aj += (OPJ_SIZE_T)w * NB_ELTS_V8;
     }
-
-    opj_aligned_free(job->h.wavelet);
-    opj_free(job);
-}
-
-
-typedef struct {
-    opj_v8dwt_t v;
-    OPJ_UINT32 rh;
-    OPJ_UINT32 w;
-    OPJ_FLOAT32 * OPJ_RESTRICT aj;
-    OPJ_UINT32 nb_columns;
-} opj_dwt97_decode_v_job_t;
-
-static void opj_dwt97_decode_v_func(void* user_data, opj_tls_t* tls)
-{
-    OPJ_UINT32 j;
-    opj_dwt97_decode_v_job_t* job;
-    OPJ_FLOAT32 * OPJ_RESTRICT aj;
-    (void)tls;
-
-    job = (opj_dwt97_decode_v_job_t*)user_data;
-
-    assert((job->nb_columns % NB_ELTS_V8) == 0);
-
-    aj = job->aj;
-    for (j = 0; j + NB_ELTS_V8 <= job->nb_columns; j += NB_ELTS_V8) {
-        OPJ_UINT32 k;
-
-        opj_v8dwt_interleave_v(&job->v, aj, job->w, NB_ELTS_V8);
-        opj_v8dwt_decode(&job->v);
-
-        for (k = 0; k < job->rh; ++k) {
-            memcpy(&aj[k * (OPJ_SIZE_T)job->w], &job->v.wavelet[k],
-                   NB_ELTS_V8 * sizeof(OPJ_FLOAT32));
+    if (j < nb_rows) {
+        /* the transform also computes the unused rows */
+        memset(h->wavelet, 0, rw * sizeof(opj_v8_t));
+        opj_v8dwt_interleave_h(h, aj, w, nb_rows - j);
+        opj_v8dwt_decode(h);
+        for (k = 0; k < rw; k++) {
+            for (l = 0; l < nb_rows - j; l++) {
+                aj[k + (OPJ_SIZE_T)w * l] = h->wavelet[k].f[l];
+            }
         }
-        aj += NB_ELTS_V8;
     }
-
-    opj_aligned_free(job->v.wavelet);
-    opj_free(job);
 }
 
+/* Vertical pass of nb_columns columns of rh samples. v->wavelet has */
+/* NB_GROUPS_V8 buffers of stride elements */
+static void opj_dwt97_decode_v_columns(opj_v8dwt_t* v, OPJ_SIZE_T stride,
+                                       OPJ_FLOAT32* OPJ_RESTRICT aj,
+                                       OPJ_UINT32 rh, OPJ_UINT32 w,
+                                       OPJ_UINT32 nb_columns)
+{
+    opj_v8dwt_t vg = *v;
+    OPJ_UINT32 j, k, g;
+
+    /* NB_GROUPS_V8 groups of NB_ELTS_V8 columns at a time, so */
+    /* that whole cache lines of the tile are read and written */
+    for (j = nb_columns; j > (NB_GROUPS_V8 * NB_ELTS_V8 - 1);
+            j -= NB_GROUPS_V8 * NB_ELTS_V8) {
+        opj_v8dwt_interleave_v_groups(v, stride, aj, w);
+        for (g = 0; g < NB_GROUPS_V8; ++g) {
+            vg.wavelet = v->wavelet + g * stride;
+            opj_v8dwt_decode(&vg);
+        }
+
+        for (k = 0; k < rh; ++k) {
+            for (g = 0; g < NB_GROUPS_V8; ++g) {
+                memcpy(&aj[k * (OPJ_SIZE_T)w + g * NB_ELTS_V8],
+                       &v->wavelet[g * stride + k],
+                       NB_ELTS_V8 * sizeof(OPJ_FLOAT32));
+            }
+        }
+        aj += NB_GROUPS_V8 * NB_ELTS_V8;
+    }
+    while (j > 0) {
+        const OPJ_UINT32 n = opj_uint_min(j, NB_ELTS_V8);
+
+        if (n < NB_ELTS_V8) {
+            /* the transform also computes the unused columns */
+            memset(v->wavelet, 0, rh * sizeof(opj_v8_t));
+        }
+        opj_v8dwt_interleave_v(v, aj, w, n);
+        opj_v8dwt_decode(v);
+
+        for (k = 0; k < rh; ++k) {
+            memcpy(&aj[k * (OPJ_SIZE_T)w], &v->wavelet[k], n * sizeof(OPJ_FLOAT32));
+        }
+        aj += n;
+        j -= n;
+    }
+}
+
+/* Set up the transform of one dimension of a resolution level */
+static void opj_dwt97_set_level(opj_v8dwt_t* d, OPJ_INT32 prev0,
+                                OPJ_INT32 prev1, OPJ_INT32 cur0, OPJ_INT32 cur1)
+{
+    d->sn = prev1 - prev0;
+    d->dn = (cur1 - cur0) - d->sn;
+    d->cas = cur0 % 2;
+    d->win_l_x0 = 0;
+    d->win_l_x1 = (OPJ_UINT32)d->sn;
+    d->win_h_x0 = 0;
+    d->win_h_x1 = (OPJ_UINT32)d->dn;
+}
+
+/* Part of a pass of the level that computes resolution resno: count rows */
+/* (horizontal) or columns (vertical) from first on */
+static OPJ_BOOL opj_dwt97_decode_part(opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
+                                      OPJ_UINT32 resno, OPJ_BOOL vertical,
+                                      OPJ_UINT32 first, OPJ_UINT32 count)
+{
+    const opj_tcd_resolution_t* res = tilec->resolutions + resno;
+    const opj_tcd_resolution_t* full = tilec->resolutions +
+                                       tilec->minimum_num_resolutions - 1;
+    const OPJ_UINT32 w = (OPJ_UINT32)(full->x1 - full->x0);
+    const OPJ_UINT32 rw = (OPJ_UINT32)(res->x1 - res->x0);
+    const OPJ_UINT32 rh = (OPJ_UINT32)(res->y1 - res->y0);
+    const OPJ_SIZE_T len = vertical ? rh : rw;
+    OPJ_FLOAT32* data = (OPJ_FLOAT32*) tilec->data;
+    opj_v8dwt_t d;
+
+    if (len == 0 || count == 0) {
+        return OPJ_TRUE;
+    }
+    if (len > SIZE_MAX / (NB_GROUPS_V8 * sizeof(opj_v8_t))) {
+        return OPJ_FALSE;
+    }
+    d.wavelet = (opj_v8_t*) opj_aligned_malloc((vertical ? NB_GROUPS_V8 : 1) *
+                len * sizeof(opj_v8_t));
+    if (!d.wavelet) {
+        /* FIXME event manager error callback */
+        return OPJ_FALSE;
+    }
+    if (vertical) {
+        opj_dwt97_set_level(&d, res[-1].y0, res[-1].y1, res->y0, res->y1);
+        opj_dwt97_decode_v_columns(&d, len, data + first, rh, w, count);
+    } else {
+        opj_dwt97_set_level(&d, res[-1].x0, res[-1].x1, res->x0, res->x1);
+        opj_dwt97_decode_h_rows(&d, data + first * (OPJ_SIZE_T)w, rw, w, count);
+    }
+    opj_aligned_free(d.wavelet);
+    return OPJ_TRUE;
+}
 
 /* <summary>                             */
 /* Inverse 9-7 wavelet transform in 2-D. */
 /* </summary>                            */
 static
-OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
-                                opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
+OPJ_BOOL opj_dwt_decode_tile_97(opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
                                 OPJ_UINT32 numres)
 {
-    opj_v8dwt_t h;
-    opj_v8dwt_t v;
-    opj_v8dwt_t vg;
+    OPJ_UINT32 resno;
 
-    opj_tcd_resolution_t* res = tilec->resolutions;
-
-    OPJ_UINT32 rw = (OPJ_UINT32)(res->x1 -
-                                 res->x0);    /* width of the resolution level computed */
-    OPJ_UINT32 rh = (OPJ_UINT32)(res->y1 -
-                                 res->y0);    /* height of the resolution level computed */
-
-    OPJ_UINT32 w = (OPJ_UINT32)(tilec->resolutions[tilec->minimum_num_resolutions -
-                                                               1].x1 -
-                                tilec->resolutions[tilec->minimum_num_resolutions - 1].x0);
-
-    OPJ_SIZE_T l_data_size;
-    const int num_threads = opj_thread_pool_get_thread_count(tp);
-
-    if (numres == 1) {
-        return OPJ_TRUE;
-    }
-
-    l_data_size = opj_dwt_max_resolution(res, numres);
-    /* overflow check */
-    if (l_data_size > (SIZE_MAX / (NB_GROUPS_V8 * sizeof(opj_v8_t)))) {
-        /* FIXME event manager error callback */
-        return OPJ_FALSE;
-    }
-    /* NB_GROUPS_V8 times: the vertical pass does NB_GROUPS_V8 groups of */
-    /* columns at a time */
-    h.wavelet = (opj_v8_t*) opj_aligned_malloc(NB_GROUPS_V8 * l_data_size *
-                                               sizeof(opj_v8_t));
-    if (!h.wavelet) {
-        /* FIXME event manager error callback */
-        return OPJ_FALSE;
-    }
-    v.wavelet = h.wavelet;
-
-    while (--numres) {
-        OPJ_FLOAT32 * OPJ_RESTRICT aj = (OPJ_FLOAT32*) tilec->data;
-        OPJ_UINT32 j;
-
-        h.sn = (OPJ_INT32)rw;
-        v.sn = (OPJ_INT32)rh;
-
-        ++res;
-
-        rw = (OPJ_UINT32)(res->x1 -
-                          res->x0);   /* width of the resolution level computed */
-        rh = (OPJ_UINT32)(res->y1 -
-                          res->y0);   /* height of the resolution level computed */
-
-        h.dn = (OPJ_INT32)(rw - (OPJ_UINT32)h.sn);
-        h.cas = res->x0 % 2;
-
-        h.win_l_x0 = 0;
-        h.win_l_x1 = (OPJ_UINT32)h.sn;
-        h.win_h_x0 = 0;
-        h.win_h_x1 = (OPJ_UINT32)h.dn;
-
-        if (num_threads <= 1 || rh < 2 * NB_ELTS_V8) {
-            for (j = 0; j + (NB_ELTS_V8 - 1) < rh; j += NB_ELTS_V8) {
-                opj_v8dwt_interleave_h(&h, aj, w, NB_ELTS_V8);
-                opj_v8dwt_decode(&h);
-                opj_v8dwt_store_h(h.wavelet, aj, rw, w);
-
-                aj += w * NB_ELTS_V8;
-            }
-        } else {
-            OPJ_UINT32 num_jobs = (OPJ_UINT32)num_threads;
-            OPJ_UINT32 step_j;
-
-            if ((rh / NB_ELTS_V8) < num_jobs) {
-                num_jobs = rh / NB_ELTS_V8;
-            }
-            step_j = ((rh / num_jobs) / NB_ELTS_V8) * NB_ELTS_V8;
-            for (j = 0; j < num_jobs; j++) {
-                opj_dwt97_decode_h_job_t* job;
-
-                job = (opj_dwt97_decode_h_job_t*) opj_malloc(sizeof(opj_dwt97_decode_h_job_t));
-                if (!job) {
-                    opj_thread_pool_wait_completion(tp, 0);
-                    opj_aligned_free(h.wavelet);
-                    return OPJ_FALSE;
-                }
-                job->h.wavelet = (opj_v8_t*)opj_aligned_malloc(l_data_size * sizeof(opj_v8_t));
-                if (!job->h.wavelet) {
-                    opj_thread_pool_wait_completion(tp, 0);
-                    opj_free(job);
-                    opj_aligned_free(h.wavelet);
-                    return OPJ_FALSE;
-                }
-                job->h.dn = h.dn;
-                job->h.sn = h.sn;
-                job->h.cas = h.cas;
-                job->h.win_l_x0 = h.win_l_x0;
-                job->h.win_l_x1 = h.win_l_x1;
-                job->h.win_h_x0 = h.win_h_x0;
-                job->h.win_h_x1 = h.win_h_x1;
-                job->rw = rw;
-                job->w = w;
-                job->aj = aj;
-                job->nb_rows = (j + 1 == num_jobs) ? (rh & (OPJ_UINT32)~
-                                                      (NB_ELTS_V8 - 1)) - j * step_j : step_j;
-                aj += w * job->nb_rows;
-                opj_thread_pool_submit_job(tp, opj_dwt97_decode_h_func, job);
-            }
-            opj_thread_pool_wait_completion(tp, 0);
-            j = rh & (OPJ_UINT32)~(NB_ELTS_V8 - 1);
-        }
-
-        if (j < rh) {
-            OPJ_UINT32 k;
-            opj_v8dwt_interleave_h(&h, aj, w, rh - j);
-            opj_v8dwt_decode(&h);
-            for (k = 0; k < rw; k++) {
-                OPJ_UINT32 l;
-                for (l = 0; l < rh - j; l++) {
-                    aj[k + (OPJ_SIZE_T)w  * l ] = h.wavelet[k].f[l];
-                }
-            }
-        }
-
-        v.dn = (OPJ_INT32)(rh - (OPJ_UINT32)v.sn);
-        v.cas = res->y0 % 2;
-        v.win_l_x0 = 0;
-        v.win_l_x1 = (OPJ_UINT32)v.sn;
-        v.win_h_x0 = 0;
-        v.win_h_x1 = (OPJ_UINT32)v.dn;
-
-        aj = (OPJ_FLOAT32*) tilec->data;
-        if (num_threads <= 1 || rw < 2 * NB_ELTS_V8) {
-            /* NB_GROUPS_V8 groups of NB_ELTS_V8 columns at a time, so */
-            /* that whole cache lines of the tile are read and written */
-            vg = v;
-            for (j = rw; j > (NB_GROUPS_V8 * NB_ELTS_V8 - 1);
-                    j -= NB_GROUPS_V8 * NB_ELTS_V8) {
-                OPJ_UINT32 k, g;
-
-                opj_v8dwt_interleave_v_groups(&v, l_data_size, aj, w);
-                for (g = 0; g < NB_GROUPS_V8; ++g) {
-                    vg.wavelet = v.wavelet + g * l_data_size;
-                    opj_v8dwt_decode(&vg);
-                }
-
-                for (k = 0; k < rh; ++k) {
-                    for (g = 0; g < NB_GROUPS_V8; ++g) {
-                        memcpy(&aj[k * (OPJ_SIZE_T)w + g * NB_ELTS_V8],
-                               &v.wavelet[g * l_data_size + k],
-                               NB_ELTS_V8 * sizeof(OPJ_FLOAT32));
-                    }
-                }
-                aj += NB_GROUPS_V8 * NB_ELTS_V8;
-            }
-            for (; j > (NB_ELTS_V8 - 1); j -= NB_ELTS_V8) {
-                OPJ_UINT32 k;
-
-                opj_v8dwt_interleave_v(&v, aj, w, NB_ELTS_V8);
-                opj_v8dwt_decode(&v);
-
-                for (k = 0; k < rh; ++k) {
-                    memcpy(&aj[k * (OPJ_SIZE_T)w], &v.wavelet[k], NB_ELTS_V8 * sizeof(OPJ_FLOAT32));
-                }
-                aj += NB_ELTS_V8;
-            }
-        } else {
-            /* "bench_dwt -I" shows that scaling is poor, likely due to RAM
-                transfer being the limiting factor. So limit the number of
-                threads.
-             */
-            OPJ_UINT32 num_jobs = opj_uint_max((OPJ_UINT32)num_threads / 2, 2U);
-            OPJ_UINT32 step_j;
-
-            if ((rw / NB_ELTS_V8) < num_jobs) {
-                num_jobs = rw / NB_ELTS_V8;
-            }
-            step_j = ((rw / num_jobs) / NB_ELTS_V8) * NB_ELTS_V8;
-            for (j = 0; j < num_jobs; j++) {
-                opj_dwt97_decode_v_job_t* job;
-
-                job = (opj_dwt97_decode_v_job_t*) opj_malloc(sizeof(opj_dwt97_decode_v_job_t));
-                if (!job) {
-                    opj_thread_pool_wait_completion(tp, 0);
-                    opj_aligned_free(h.wavelet);
-                    return OPJ_FALSE;
-                }
-                job->v.wavelet = (opj_v8_t*)opj_aligned_malloc(l_data_size * sizeof(opj_v8_t));
-                if (!job->v.wavelet) {
-                    opj_thread_pool_wait_completion(tp, 0);
-                    opj_free(job);
-                    opj_aligned_free(h.wavelet);
-                    return OPJ_FALSE;
-                }
-                job->v.dn = v.dn;
-                job->v.sn = v.sn;
-                job->v.cas = v.cas;
-                job->v.win_l_x0 = v.win_l_x0;
-                job->v.win_l_x1 = v.win_l_x1;
-                job->v.win_h_x0 = v.win_h_x0;
-                job->v.win_h_x1 = v.win_h_x1;
-                job->rh = rh;
-                job->w = w;
-                job->aj = aj;
-                job->nb_columns = (j + 1 == num_jobs) ? (rw & (OPJ_UINT32)~
-                                  (NB_ELTS_V8 - 1)) - j * step_j : step_j;
-                aj += job->nb_columns;
-                opj_thread_pool_submit_job(tp, opj_dwt97_decode_v_func, job);
-            }
-            opj_thread_pool_wait_completion(tp, 0);
-        }
-
-        if (rw & (NB_ELTS_V8 - 1)) {
-            OPJ_UINT32 k;
-
-            j = rw & (NB_ELTS_V8 - 1);
-
-            opj_v8dwt_interleave_v(&v, aj, w, j);
-            opj_v8dwt_decode(&v);
-
-            for (k = 0; k < rh; ++k) {
-                memcpy(&aj[k * (OPJ_SIZE_T)w], &v.wavelet[k],
-                       (OPJ_SIZE_T)j * sizeof(OPJ_FLOAT32));
-            }
+    for (resno = 1; resno < numres; ++resno) {
+        const opj_tcd_resolution_t* res = tilec->resolutions + resno;
+        if (!opj_dwt97_decode_part(tilec, resno, OPJ_FALSE, 0,
+                                   (OPJ_UINT32)(res->y1 - res->y0)) ||
+                !opj_dwt97_decode_part(tilec, resno, OPJ_TRUE, 0,
+                                       (OPJ_UINT32)(res->x1 - res->x0))) {
+            return OPJ_FALSE;
         }
     }
-
-    opj_aligned_free(h.wavelet);
     return OPJ_TRUE;
 }
+
+/* With several threads, the thread that ends the last job of a stage (the */
+/* code-blocks, then each pass of each level) submits the next one, so the */
+/* threads don't wait for all the components to be at the same stage. */
+#define OPJ_DWT97_MAX_JOBS 32
+/* Levels up to this number of samples are not worth a job of their own */
+#define OPJ_DWT97_SMALL (128 * 128)
+
+typedef struct {
+    opj_dwt97_chain_t* chain;
+    OPJ_UINT32 first;
+    OPJ_UINT32 count;
+} opj_dwt97_job_t;
+
+struct opj_dwt97_chain {
+    opj_thread_pool_t* tp;
+    opj_tcd_tilecomp_t* tilec;
+    OPJ_UINT32 numres;
+    volatile OPJ_BOOL* pret;
+    opj_mutex_t* mutex;
+    OPJ_UINT32 pending;         /* jobs of the current stage, under mutex */
+    /* the current stage, set before its jobs are submitted */
+    OPJ_UINT32 resno;
+    OPJ_BOOL vertical;
+    opj_dwt97_job_t jobs[OPJ_DWT97_MAX_JOBS];
+};
+
+static void opj_dwt97_job_func(void* user_data, opj_tls_t* tls)
+{
+    opj_dwt97_job_t* job = (opj_dwt97_job_t*) user_data;
+    opj_dwt97_chain_t* chain = job->chain;
+    (void)tls;
+
+    if (*chain->pret && !opj_dwt97_decode_part(chain->tilec, chain->resno,
+            chain->vertical, job->first, job->count)) {
+        *chain->pret = OPJ_FALSE;
+    }
+    opj_dwt97_chain_job_done(chain);
+}
+
+static void opj_dwt97_chain_next_stage(opj_dwt97_chain_t* chain)
+{
+    const opj_tcd_resolution_t* res;
+    OPJ_UINT32 extent, step, num_jobs, i;
+
+    if (chain->resno == 0) {
+        /* All the code-blocks are decoded */
+        while (chain->resno + 1 < chain->numres) {
+            res = chain->tilec->resolutions + chain->resno + 1;
+            if ((OPJ_SIZE_T)(res->x1 - res->x0) * (OPJ_SIZE_T)(res->y1 - res->y0) >
+                    OPJ_DWT97_SMALL) {
+                break;
+            }
+            ++chain->resno;
+        }
+        if (*chain->pret &&
+                !opj_dwt_decode_tile_97(chain->tilec, chain->resno + 1)) {
+            *chain->pret = OPJ_FALSE;
+        }
+        chain->vertical = OPJ_TRUE;
+    }
+    if (chain->vertical) {
+        ++chain->resno;
+    }
+    chain->vertical = !chain->vertical;
+    if (chain->resno >= chain->numres || !*chain->pret) {
+        return;
+    }
+
+    res = chain->tilec->resolutions + chain->resno;
+    extent = (OPJ_UINT32)(chain->vertical ? res->x1 - res->x0 :
+                          res->y1 - res->y0);
+    num_jobs = opj_uint_min(OPJ_DWT97_MAX_JOBS,
+                            2U * (OPJ_UINT32)opj_thread_pool_get_thread_count(chain->tp));
+    /* Whole groups of columns or rows */
+    step = opj_uint_ceildiv(extent, num_jobs);
+    step = opj_uint_ceildiv(step, NB_GROUPS_V8 * NB_ELTS_V8) *
+           (NB_GROUPS_V8 * NB_ELTS_V8);
+    num_jobs = opj_uint_ceildiv(extent, step);
+
+    chain->pending = num_jobs;
+    for (i = 0; i < num_jobs; ++i) {
+        chain->jobs[i].chain = chain;
+        chain->jobs[i].first = i * step;
+        chain->jobs[i].count = opj_uint_min(step, extent - i * step);
+    }
+    /* The last job started can end the stage and reuse chain->jobs: num_jobs */
+    /* is local, and job 0 is kept for this thread, so that cannot happen */
+    /* before the loop is over */
+    for (i = 1; i < num_jobs; ++i) {
+        if (!opj_thread_pool_submit_next_job(chain->tp, opj_dwt97_job_func,
+                                             &chain->jobs[i])) {
+            opj_dwt97_job_func(&chain->jobs[i], NULL);
+        }
+    }
+    opj_dwt97_job_func(&chain->jobs[0], NULL);
+}
+
+opj_dwt97_chain_t* opj_dwt97_chain_create(opj_thread_pool_t* tp,
+        opj_tcd_tilecomp_t* tilec, OPJ_UINT32 numres, volatile OPJ_BOOL* pret)
+{
+    opj_dwt97_chain_t* chain = (opj_dwt97_chain_t*) opj_calloc(1, sizeof(*chain));
+    if (!chain) {
+        return NULL;
+    }
+    chain->mutex = opj_mutex_create();
+    if (!chain->mutex) {
+        opj_free(chain);
+        return NULL;
+    }
+    chain->tp = tp;
+    chain->tilec = tilec;
+    chain->numres = numres;
+    chain->pret = pret;
+    return chain;
+}
+
+void opj_dwt97_chain_add_job(opj_dwt97_chain_t* chain)
+{
+    opj_mutex_lock(chain->mutex);
+    ++chain->pending;
+    opj_mutex_unlock(chain->mutex);
+}
+
+void opj_dwt97_chain_job_done(opj_dwt97_chain_t* chain)
+{
+    OPJ_BOOL last;
+    opj_mutex_lock(chain->mutex);
+    last = --chain->pending == 0;
+    opj_mutex_unlock(chain->mutex);
+    if (last) {
+        opj_dwt97_chain_next_stage(chain);
+    }
+}
+
+void opj_dwt97_chain_destroy(opj_dwt97_chain_t* chain)
+{
+    if (chain) {
+        opj_mutex_destroy(chain->mutex);
+        opj_free(chain);
+    }
+}
+
+#ifdef OPJ_DWT97_STRIPS
+/* Inverse 9-7 transform of a whole tile, strip by strip: each level takes its */
+/* next low pass rows from the level below, which computes them when they are */
+/* missing, and decodes its code-blocks when it reaches them. The operations on */
+/* each sample are those of opj_v8dwt_decode_fused_avx(). */
+
+/* Low pass rows of a strip, which has twice as many rows */
+#define OPJ_STRIP_N 8
+/* Subband rows whose code-blocks are decoded at a time: the tallest ones */
+#define OPJ_STRIP_BAND_ROWS 64
+/* The most rows a strip computes: the last one goes on to the end */
+#define OPJ_STRIP_MAX_ROWS (2 * OPJ_STRIP_N + 5)
+/* Columns that may be read or written past the end of a row */
+#define OPJ_STRIP_PAD 24
+
+/* A resolution level of a component */
+typedef struct {
+    OPJ_UINT32 rw, rh;          /* size of the level */
+    OPJ_UINT32 snh, dnh;        /* number of low and high pass columns */
+    OPJ_UINT32 snv, dnv;        /* number of low and high pass rows */
+    OPJ_UINT32 next;            /* first low pass row still to be done */
+    OPJ_UINT32 done;            /* number of rows computed */
+    /* HL, LH and HH: the rows of code-blocks that next is in, not dequantized. */
+    /* Not set, to be taken as zeros, unless data */
+    OPJ_INT16* band[3];
+    OPJ_BOOL data[3];
+    OPJ_SIZE_T band_stride;
+    OPJ_FLOAT32 stepsize[3];
+    OPJ_FLOAT32* state;         /* 4 rows that the vertical pass goes on with */
+    OPJ_FLOAT32* out;           /* the last out_rows (a power of 2) rows computed */
+    OPJ_UINT32 out_rows;
+    OPJ_SIZE_T stride;          /* of state and out, and of tmp when computing it */
+} opj_strip_level_t;
+
+typedef struct {
+    opj_tcd_t* tcd;
+    opj_t1_t* t1;
+    opj_event_mgr_t* manager;
+    OPJ_UINT32 first;           /* first resolution computed in strips */
+    OPJ_UINT32 last;            /* the one of the picture */
+    OPJ_FLOAT32* tmp[2];        /* low and high pass rows after the horizontal pass */
+    void* mem;
+    opj_strip_level_t* levels;  /* per component, from resolution first - 1 on */
+} opj_strips_t;
+
+/* x += (a + b) * c */
+#define OPJ_STRIP_LIFT(x, a, b, c) \
+    x = _mm256_add_ps(x, _mm256_mul_ps(_mm256_add_ps(a, b), c))
+
+/* The body of opj_v8dwt_decode_fused_avx(): x0 and x1 are the next low and */
+/* high pass elements, already scaled, and xm4 and xm3 become final */
+#define OPJ_STRIP_STEP(x0, x1, xm4, xm3, xm2, xm1) \
+    do { \
+        OPJ_STRIP_LIFT(x0, xm1, x1, c_delta); \
+        OPJ_STRIP_LIFT(xm1, xm2, x0, c_gamma); \
+        OPJ_STRIP_LIFT(xm2, xm3, xm1, c_beta); \
+        OPJ_STRIP_LIFT(xm3, xm4, xm2, c_alpha); \
+    } while (0)
+
+/* The first 4 elements, scaled. As those of opj_v8dwt_lift_avx(), the first */
+/* and the last element have the same neighbour on both sides */
+#define OPJ_STRIP_HEAD(x0, x1, x2, x3) \
+    do { \
+        OPJ_STRIP_LIFT(x0, x1, x1, c_delta); \
+        OPJ_STRIP_LIFT(x2, x1, x3, c_delta); \
+        OPJ_STRIP_LIFT(x1, x0, x2, c_gamma); \
+        OPJ_STRIP_LIFT(x0, x1, x1, c_beta); \
+    } while (0)
+
+/* The last 4 elements, of an even number */
+#define OPJ_STRIP_TAIL_EVEN(xm4, xm3, xm2, xm1) \
+    do { \
+        OPJ_STRIP_LIFT(xm1, xm2, xm2, c_gamma); \
+        OPJ_STRIP_LIFT(xm2, xm3, xm1, c_beta); \
+        OPJ_STRIP_LIFT(xm3, xm4, xm2, c_alpha); \
+        OPJ_STRIP_LIFT(xm1, xm2, xm2, c_alpha); \
+    } while (0)
+
+/* The last 5 elements, of an odd number, x0 being scaled */
+#define OPJ_STRIP_TAIL_ODD(x0, xm4, xm3, xm2, xm1) \
+    do { \
+        OPJ_STRIP_STEP(x0, xm1, xm4, xm3, xm2, xm1); \
+        OPJ_STRIP_LIFT(x0, xm1, xm1, c_beta); \
+        OPJ_STRIP_LIFT(xm1, xm2, x0, c_alpha); \
+    } while (0)
+
+/* two_invK of opj_v8dwt_decode() is 1.625732422f */
+#define OPJ_STRIP_CONSTANTS \
+    const __m256 k_low = _mm256_set1_ps(opj_K); \
+    const __m256 k_high = _mm256_set1_ps(1.625732422f); \
+    const __m256 c_delta = _mm256_set1_ps(-opj_dwt_delta); \
+    const __m256 c_gamma = _mm256_set1_ps(-opj_dwt_gamma); \
+    const __m256 c_beta = _mm256_set1_ps(-opj_dwt_beta); \
+    const __m256 c_alpha = _mm256_set1_ps(-opj_dwt_alpha)
+
+#define OPJ_STRIP_TRANSPOSE(v) \
+    OPJ_TRANSPOSE8_PS((v)[0], (v)[1], (v)[2], (v)[3], (v)[4], (v)[5], (v)[6], (v)[7])
+
+/* 8 columns of 8 rows of a subband from row b of those kept, dequantized as by */
+/* opj_t1_clbl_decode_processor() */
+static INLINE void opj_strip_load_band(const opj_strip_level_t* lev,
+                                       OPJ_UINT32 bandno, OPJ_UINT32 b,
+                                       OPJ_UINT32 col, __m256* OPJ_RESTRICT v)
+{
+    const OPJ_SIZE_T stride = lev->band_stride;
+    const OPJ_INT16* src = lev->band[bandno] + b * stride + col;
+    const __m256 stepsize = _mm256_set1_ps(lev->stepsize[bandno]);
+    OPJ_UINT32 k;
+
+    if (!lev->data[bandno]) {
+        for (k = 0; k < 8; ++k) {
+            v[k] = _mm256_setzero_ps();
+        }
+        return;
+    }
+    for (k = 0; k < 8; ++k) {
+        v[k] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(
+                _mm_loadu_si128((const __m128i*)(src + k * stride)))), stepsize);
+    }
+    OPJ_STRIP_TRANSPOSE(v);
+}
+
+/* Horizontal pass of 8 rows: of LL, at low, and HL, or of LH and HH if low is */
+/* NULL. b is their first row in the subbands kept */
+static void opj_strip_decode_h(const opj_strip_level_t* lev,
+                               const OPJ_FLOAT32* low, OPJ_SIZE_T low_stride,
+                               OPJ_UINT32 b, OPJ_FLOAT32* OPJ_RESTRICT dst)
+{
+    OPJ_STRIP_CONSTANTS;
+    const OPJ_UINT32 sn = lev->snh;
+    const OPJ_UINT32 dn = lev->dnh;
+    __m256 lo[8], hi[8];
+    __m256 out[32];             /* the elements computed, not written yet */
+    __m256 xm4, xm3, xm2, xm1;
+    OPJ_UINT32 i, q, k, num_out = 0;
+
+    xm4 = xm3 = xm2 = xm1 = _mm256_setzero_ps();
+    for (i = 0; i < sn; i += 8) {
+        const OPJ_UINT32 end = opj_uint_min(8, dn - i);
+
+        if (low) {
+            for (k = 0; k < 8; ++k) {
+                lo[k] = _mm256_loadu_ps(low + i + k * low_stride);
+            }
+            OPJ_STRIP_TRANSPOSE(lo);
+        } else {
+            opj_strip_load_band(lev, 1, b, i, lo);
+        }
+        opj_strip_load_band(lev, low ? 0 : 2, b, i, hi);
+
+        q = 0;
+        if (i == 0) {
+            xm4 = _mm256_mul_ps(lo[0], k_low);
+            xm3 = _mm256_mul_ps(hi[0], k_high);
+            xm2 = _mm256_mul_ps(lo[1], k_low);
+            xm1 = _mm256_mul_ps(hi[1], k_high);
+            OPJ_STRIP_HEAD(xm4, xm3, xm2, xm1);
+            q = 2;
+        }
+        for (; q < end; ++q) {
+            __m256 x0 = _mm256_mul_ps(lo[q], k_low);
+            __m256 x1 = _mm256_mul_ps(hi[q], k_high);
+            OPJ_STRIP_STEP(x0, x1, xm4, xm3, xm2, xm1);
+            out[num_out++] = xm4;
+            out[num_out++] = xm3;
+            xm4 = xm2;
+            xm3 = xm1;
+            xm2 = x0;
+            xm1 = x1;
+        }
+        if (i + 8 >= sn) {
+            if (sn > dn) {
+                __m256 x0 = _mm256_mul_ps(lo[end], k_low);
+                OPJ_STRIP_TAIL_ODD(x0, xm4, xm3, xm2, xm1);
+                out[num_out + 4] = x0;
+            } else {
+                OPJ_STRIP_TAIL_EVEN(xm4, xm3, xm2, xm1);
+            }
+            out[num_out] = xm4;
+            out[num_out + 1] = xm3;
+            out[num_out + 2] = xm2;
+            out[num_out + 3] = xm1;
+            /* the last block is written whole, there is room for it */
+            num_out = (num_out + 4 + (sn - dn) + 7) & ~7U;
+        }
+
+        for (q = 0; q + 8 <= num_out; q += 8) {
+            OPJ_STRIP_TRANSPOSE(out + q);
+            for (k = 0; k < 8; ++k) {
+                _mm256_storeu_ps(dst + k * lev->stride, out[q + k]);
+            }
+            dst += 8;
+        }
+        /* 4 elements are left, but at the end */
+        for (k = 0; q < num_out; ++q, ++k) {
+            out[k] = out[q];
+        }
+        num_out = k;
+    }
+    _mm256_zeroupper();
+}
+
+/* Vertical pass of 16 columns of a strip: num rows of the low pass half l and */
+/* of the high pass half h, and one more of l if odd. Computes the rows */
+/* rows[0] to rows[2 * num - 1], but for the first 4 in the first strip, and */
+/* those that are left in the last one */
+static void opj_strip_decode_v(const OPJ_FLOAT32* OPJ_RESTRICT l, OPJ_SIZE_T lw,
+                               const OPJ_FLOAT32* OPJ_RESTRICT h, OPJ_SIZE_T hw,
+                               OPJ_FLOAT32* OPJ_RESTRICT state, OPJ_SIZE_T sw,
+                               OPJ_FLOAT32* const* rows, OPJ_SIZE_T col,
+                               OPJ_UINT32 num, OPJ_BOOL first, OPJ_BOOL last,
+                               OPJ_BOOL odd)
+{
+    OPJ_STRIP_CONSTANTS;
+    /* a and b are 8 columns each */
+    __m256 am4, am3, am2, am1, bm4, bm3, bm2, bm1;
+    OPJ_UINT32 q = 0;
+
+    if (first) {
+        am4 = _mm256_mul_ps(_mm256_loadu_ps(l), k_low);
+        bm4 = _mm256_mul_ps(_mm256_loadu_ps(l + 8), k_low);
+        am3 = _mm256_mul_ps(_mm256_loadu_ps(h), k_high);
+        bm3 = _mm256_mul_ps(_mm256_loadu_ps(h + 8), k_high);
+        am2 = _mm256_mul_ps(_mm256_loadu_ps(l + lw), k_low);
+        bm2 = _mm256_mul_ps(_mm256_loadu_ps(l + lw + 8), k_low);
+        am1 = _mm256_mul_ps(_mm256_loadu_ps(h + hw), k_high);
+        bm1 = _mm256_mul_ps(_mm256_loadu_ps(h + hw + 8), k_high);
+        OPJ_STRIP_HEAD(am4, am3, am2, am1);
+        OPJ_STRIP_HEAD(bm4, bm3, bm2, bm1);
+        q = 2;
+        l += 2 * lw;
+        h += 2 * hw;
+    } else {
+        am4 = _mm256_loadu_ps(state);
+        bm4 = _mm256_loadu_ps(state + 8);
+        am3 = _mm256_loadu_ps(state + sw);
+        bm3 = _mm256_loadu_ps(state + sw + 8);
+        am2 = _mm256_loadu_ps(state + 2 * sw);
+        bm2 = _mm256_loadu_ps(state + 2 * sw + 8);
+        am1 = _mm256_loadu_ps(state + 3 * sw);
+        bm1 = _mm256_loadu_ps(state + 3 * sw + 8);
+    }
+    for (; q < num; ++q) {
+        OPJ_FLOAT32* OPJ_RESTRICT d0 = rows[2 * q] + col;
+        OPJ_FLOAT32* OPJ_RESTRICT d1 = rows[2 * q + 1] + col;
+        __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(l), k_low);
+        __m256 b0 = _mm256_mul_ps(_mm256_loadu_ps(l + 8), k_low);
+        __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(h), k_high);
+        __m256 b1 = _mm256_mul_ps(_mm256_loadu_ps(h + 8), k_high);
+        OPJ_STRIP_STEP(a0, a1, am4, am3, am2, am1);
+        OPJ_STRIP_STEP(b0, b1, bm4, bm3, bm2, bm1);
+        _mm256_storeu_ps(d0, am4);
+        _mm256_storeu_ps(d0 + 8, bm4);
+        _mm256_storeu_ps(d1, am3);
+        _mm256_storeu_ps(d1 + 8, bm3);
+        am4 = am2;
+        am3 = am1;
+        am2 = a0;
+        am1 = a1;
+        bm4 = bm2;
+        bm3 = bm1;
+        bm2 = b0;
+        bm1 = b1;
+        l += lw;
+        h += hw;
+    }
+    if (last) {
+        if (odd) {
+            __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(l), k_low);
+            __m256 b0 = _mm256_mul_ps(_mm256_loadu_ps(l + 8), k_low);
+            OPJ_STRIP_TAIL_ODD(a0, am4, am3, am2, am1);
+            OPJ_STRIP_TAIL_ODD(b0, bm4, bm3, bm2, bm1);
+            _mm256_storeu_ps(rows[2 * q + 4] + col, a0);
+            _mm256_storeu_ps(rows[2 * q + 4] + col + 8, b0);
+        } else {
+            OPJ_STRIP_TAIL_EVEN(am4, am3, am2, am1);
+            OPJ_STRIP_TAIL_EVEN(bm4, bm3, bm2, bm1);
+        }
+        _mm256_storeu_ps(rows[2 * q] + col, am4);
+        _mm256_storeu_ps(rows[2 * q] + col + 8, bm4);
+        _mm256_storeu_ps(rows[2 * q + 1] + col, am3);
+        _mm256_storeu_ps(rows[2 * q + 1] + col + 8, bm3);
+        _mm256_storeu_ps(rows[2 * q + 2] + col, am2);
+        _mm256_storeu_ps(rows[2 * q + 2] + col + 8, bm2);
+        _mm256_storeu_ps(rows[2 * q + 3] + col, am1);
+        _mm256_storeu_ps(rows[2 * q + 3] + col + 8, bm1);
+    } else {
+        _mm256_storeu_ps(state, am4);
+        _mm256_storeu_ps(state + 8, bm4);
+        _mm256_storeu_ps(state + sw, am3);
+        _mm256_storeu_ps(state + sw + 8, bm3);
+        _mm256_storeu_ps(state + 2 * sw, am2);
+        _mm256_storeu_ps(state + 2 * sw + 8, bm2);
+        _mm256_storeu_ps(state + 3 * sw, am1);
+        _mm256_storeu_ps(state + 3 * sw + 8, bm1);
+    }
+    _mm256_zeroupper();
+}
+
+/* Decodes the code-blocks of the next OPJ_STRIP_BAND_ROWS rows of a level */
+static OPJ_BOOL opj_strip_decode_cblks(opj_strips_t* s, opj_strip_level_t* lev,
+                                       const opj_tcd_resolution_t* res)
+{
+    OPJ_UINT32 bandno, precno, cblkno;
+
+    for (bandno = 0; bandno < 3; ++bandno) {
+        const opj_tcd_band_t* band = res->bands + bandno;
+
+        lev->data[bandno] = OPJ_FALSE;
+        for (precno = 0; precno < res->pw * res->ph; ++precno) {
+            const opj_tcd_precinct_t* precinct = band->precincts + precno;
+
+            for (cblkno = 0; cblkno < precinct->cw * precinct->ch; ++cblkno) {
+                opj_tcd_cblk_dec_t* cblk = precinct->cblks.dec + cblkno;
+                const OPJ_UINT32 y = (OPJ_UINT32)(cblk->y0 - band->y0) - lev->next;
+
+                /* y wraps around for those before */
+                if (y >= OPJ_STRIP_BAND_ROWS || cblk->numchunks == 0 ||
+                        cblk->x0 >= cblk->x1 || cblk->y0 >= cblk->y1) {
+                    continue;
+                }
+                if (!lev->data[bandno]) {
+                    lev->data[bandno] = OPJ_TRUE;
+                    memset(lev->band[bandno], 0,
+                           OPJ_STRIP_BAND_ROWS * lev->band_stride * sizeof(OPJ_INT16));
+                }
+                if (!opj_t1_decode_cblk_int16(s->t1, cblk, band->bandno, s->manager,
+                                              lev->band[bandno] + y * lev->band_stride +
+                                              (cblk->x0 - band->x0),
+                                              lev->band_stride)) {
+                    return OPJ_FALSE;
+                }
+            }
+        }
+    }
+    return OPJ_TRUE;
+}
+
+/* Computes the next strip of resolution resno */
+static OPJ_BOOL opj_strip_decode_next(opj_strips_t* s, OPJ_UINT32 compno,
+                                      OPJ_UINT32 resno)
+{
+    static const OPJ_FLOAT32 zeros[16] = { 0 };
+    opj_tcd_tilecomp_t* tilec = s->tcd->tcd_image->tiles->comps + compno;
+    opj_strip_level_t* lev = s->levels + compno * (s->last - s->first + 2) +
+                             resno - s->first + 1;
+    opj_strip_level_t* low = lev - 1;
+    const OPJ_UINT32 i = lev->next;
+    const OPJ_UINT32 b = i & (OPJ_STRIP_BAND_ROWS - 1);
+    const OPJ_UINT32 nl = opj_uint_min(OPJ_STRIP_N, lev->snv - i);
+    const OPJ_UINT32 nh = opj_uint_min(OPJ_STRIP_N, lev->dnv - i);
+    const OPJ_BOOL last = i + nl == lev->snv;
+    const OPJ_SIZE_T w = lev->stride;
+    /* rows[r] is row 2 * i - 4 + r of the level */
+    const OPJ_UINT32 first_row = i ? 0 : 4;
+    const OPJ_UINT32 num_rows = 2 * nh + (last ? 4 + nl - nh : 0);
+    OPJ_FLOAT32* rows[OPJ_STRIP_MAX_ROWS];
+    /* for the last columns of the picture, which has no padding */
+    OPJ_FLOAT32 part[OPJ_STRIP_MAX_ROWS * 16];
+    OPJ_FLOAT32* part_rows[OPJ_STRIP_MAX_ROWS];
+    OPJ_UINT32 r, col;
+    OPJ_BOOL high;
+
+    while (low->done < i + nl) {
+        if (!opj_strip_decode_next(s, compno, resno - 1)) {
+            return OPJ_FALSE;
+        }
+    }
+    if (b == 0 && !opj_strip_decode_cblks(s, lev, tilec->resolutions + resno)) {
+        return OPJ_FALSE;
+    }
+
+    high = lev->data[1] || lev->data[2];
+    opj_strip_decode_h(lev, low->out + (i & (low->out_rows - 1)) * low->stride,
+                       low->stride, b, s->tmp[0]);
+    if (high) {
+        opj_strip_decode_h(lev, NULL, 0, b, s->tmp[1]);
+    }
+
+    for (r = first_row; r < num_rows; ++r) {
+        const OPJ_UINT32 y = 2 * i + r - 4;
+        rows[r] = resno == s->last ?
+                  (OPJ_FLOAT32*)tilec->data + y * (OPJ_SIZE_T)lev->rw :
+                  lev->out + (y & (lev->out_rows - 1)) * w;
+        part_rows[r] = part + r * 16;
+    }
+    for (col = 0; col < lev->rw; col += 16) {
+        const OPJ_BOOL is_part = resno == s->last && col + 16 > lev->rw;
+
+        opj_strip_decode_v(s->tmp[0] + col, w, high ? s->tmp[1] + col : zeros,
+                           high ? w : 0, lev->state + col, w,
+                           is_part ? part_rows : rows, is_part ? 0 : col,
+                           nh, i == 0, last, nl > nh);
+        for (r = first_row; is_part && r < num_rows; ++r) {
+            memcpy(rows[r] + col, part_rows[r], (lev->rw - col) * sizeof(OPJ_FLOAT32));
+        }
+    }
+    lev->next = i + nl;
+    lev->done = last ? lev->rh : 2 * lev->next - 4;
+    return OPJ_TRUE;
+}
+
+/* The next count bytes of s->mem, or only counts them if it is NULL */
+static void* opj_strip_take(const opj_strips_t* s, OPJ_SIZE_T* used, OPJ_SIZE_T count)
+{
+    void* p = s->mem ? (OPJ_BYTE*)s->mem + *used : NULL;
+    *used += (count + 63U) & ~(OPJ_SIZE_T)63U;
+    return p;
+}
+
+/* Sets the sizes of the buffers, and their addresses if s->mem isn't NULL. */
+/* Returns the size of s->mem */
+static OPJ_SIZE_T opj_strip_set_buffers(opj_strips_t* s)
+{
+    opj_strip_level_t* lev = s->levels;
+    OPJ_UINT32 compno, resno, bandno;
+    OPJ_SIZE_T used = 0, tmp_size;
+
+    for (compno = 0; compno < s->tcd->image->numcomps; ++compno) {
+        const opj_tcd_tilecomp_t* tilec = s->tcd->tcd_image->tiles->comps + compno;
+        const opj_tcd_resolution_t* res = tilec->resolutions + s->first - 1;
+
+        for (resno = s->first - 1; resno <= s->last; ++resno, ++res, ++lev) {
+            lev->rw = (OPJ_UINT32)res->x1;
+            lev->rh = (OPJ_UINT32)res->y1;
+            lev->stride = (lev->rw + OPJ_STRIP_PAD + 15U) & ~15U;
+            if (resno < s->last) {
+                /* a strip is computed when less than OPJ_STRIP_N rows are left */
+                lev->out_rows = 4 * OPJ_STRIP_N;
+                while (resno < s->first && lev->out_rows < lev->rh) {
+                    lev->out_rows *= 2;
+                }
+                lev->out = (OPJ_FLOAT32*)opj_strip_take(s, &used,
+                           lev->out_rows * lev->stride * sizeof(OPJ_FLOAT32));
+            }
+            if (resno < s->first) {
+                continue;
+            }
+            lev->snh = (OPJ_UINT32)res[-1].x1;
+            lev->dnh = lev->rw - lev->snh;
+            lev->snv = (OPJ_UINT32)res[-1].y1;
+            lev->dnv = lev->rh - lev->snv;
+            lev->band_stride = (lev->snh + OPJ_STRIP_PAD + 31U) & ~31U;
+            for (bandno = 0; bandno < 3; ++bandno) {
+                lev->stepsize[bandno] = 0.5f * res->bands[bandno].stepsize;
+                lev->band[bandno] = (OPJ_INT16*)opj_strip_take(s, &used,
+                                    OPJ_STRIP_BAND_ROWS * lev->band_stride *
+                                    sizeof(OPJ_INT16));
+            }
+            lev->state = (OPJ_FLOAT32*)opj_strip_take(s, &used, 4 * lev->stride *
+                         sizeof(OPJ_FLOAT32));
+        }
+    }
+    tmp_size = OPJ_STRIP_N * lev[-1].stride * sizeof(OPJ_FLOAT32);
+    s->tmp[0] = (OPJ_FLOAT32*)opj_strip_take(s, &used, tmp_size);
+    s->tmp[1] = (OPJ_FLOAT32*)opj_strip_take(s, &used, tmp_size);
+    return used;
+}
+
+/* Decodes the tile, once the buffers are allocated */
+static OPJ_BOOL opj_strip_decode_tile(opj_strips_t* s)
+{
+    const OPJ_UINT32 num_levels = s->last - s->first + 2;
+    const OPJ_UINT32 numcomps = s->tcd->image->numcomps;
+    const opj_strip_level_t* top = s->levels + num_levels - 1;
+    volatile OPJ_BOOL ret = OPJ_TRUE;
+    OPJ_UINT32 compno, y;
+
+    /* The small resolutions as usual, in the tile-components */
+    for (compno = 0; compno < numcomps && ret; ++compno) {
+        opj_t1_decode_cblks(s->tcd, &ret, s->tcd->tcd_image->tiles->comps + compno,
+                            s->first, s->tcd->tcp->tccps + compno, s->manager, NULL,
+                            OPJ_FALSE, NULL);
+    }
+    opj_thread_pool_wait_completion(s->tcd->thread_pool, 0);
+    for (compno = 0; compno < numcomps && ret; ++compno) {
+        opj_tcd_tilecomp_t* tilec = s->tcd->tcd_image->tiles->comps + compno;
+        opj_strip_level_t* low = s->levels + compno * num_levels;
+
+        ret = opj_dwt_decode_tile_97(tilec, s->first);
+        for (y = 0; y < low->rh; ++y) {
+            memcpy(low->out + y * low->stride, tilec->data + y * (OPJ_SIZE_T)top->rw,
+                   low->rw * sizeof(OPJ_FLOAT32));
+        }
+        low->done = low->rh;
+    }
+
+    while (ret && top->done < top->rh) {
+        y = top->done;
+        for (compno = 0; compno < numcomps && ret; ++compno) {
+            ret = opj_strip_decode_next(s, compno, s->last);
+        }
+        if (ret) {
+            opj_tcd_finish_rows(s->tcd, y, top->done);
+        }
+    }
+    return ret;
+}
+
+OPJ_BOOL opj_dwt97_decode_strips(opj_tcd_t* tcd, opj_event_mgr_t* p_manager,
+                                 OPJ_BOOL* p_done)
+{
+    const opj_tcd_tilecomp_t* tilec = tcd->tcd_image->tiles->comps;
+    opj_strips_t s;
+    OPJ_BOOL ret = OPJ_TRUE;
+
+    memset(&s, 0, sizeof(s));
+    s.tcd = tcd;
+    s.manager = p_manager;
+    s.last = tilec->minimum_num_resolutions - 1;
+    /* The small levels are done as a whole */
+    s.first = 1;
+    while (s.first <= s.last && (tilec->resolutions[s.first].x1 <= 64 ||
+                                 tilec->resolutions[s.first].y1 <= 64)) {
+        ++s.first;
+    }
+    if (s.first > s.last) {
+        return OPJ_TRUE;
+    }
+    s.t1 = opj_t1_create(OPJ_FALSE);
+    s.levels = (opj_strip_level_t*) opj_calloc((OPJ_SIZE_T)tcd->image->numcomps *
+               (s.last - s.first + 2), sizeof(opj_strip_level_t));
+    if (s.t1 && s.levels) {
+        s.mem = opj_aligned_32_malloc(opj_strip_set_buffers(&s));
+    }
+    if (s.mem) {
+        opj_strip_set_buffers(&s);
+        *p_done = OPJ_TRUE;
+        ret = opj_strip_decode_tile(&s);
+    }
+    if (s.t1) {
+        opj_t1_destroy(s.t1);
+    }
+    opj_aligned_free(s.mem);
+    opj_free(s.levels);
+    return ret;
+}
+#endif /* OPJ_DWT97_STRIPS */
 
 static
 OPJ_BOOL opj_dwt_decode_partial_97(opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
@@ -4635,7 +5153,7 @@ OPJ_BOOL opj_dwt_decode_real(opj_tcd_t *p_tcd,
                              OPJ_UINT32 numres)
 {
     if (p_tcd->whole_tile_decoding) {
-        return opj_dwt_decode_tile_97(p_tcd->thread_pool, tilec, numres);
+        return opj_dwt_decode_tile_97(tilec, numres);
     } else {
         return opj_dwt_decode_partial_97(tilec, numres);
     }

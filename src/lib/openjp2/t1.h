@@ -234,18 +234,40 @@ Decode the code-blocks of a tile
 @param tcd TCD handle
 @param pret Pointer to return value
 @param tilec The tile to decode
+@param numres Number of resolutions to decode
 @param tccp Tile coding parameters
 @param p_manager the event manager
 @param p_manager_mutex mutex for the event manager
 @param check_pterm whether PTERM correct termination should be checked
+@param dwt inverse DWT to start when the code-blocks are decoded, or NULL
 */
 void opj_t1_decode_cblks(opj_tcd_t* tcd,
                          volatile OPJ_BOOL* pret,
                          opj_tcd_tilecomp_t* tilec,
+                         OPJ_UINT32 numres,
                          opj_tccp_t* tccp,
                          opj_event_mgr_t *p_manager,
                          opj_mutex_t* p_manager_mutex,
-                         OPJ_BOOL check_pterm);
+                         OPJ_BOOL check_pterm,
+                         struct opj_dwt97_chain* dwt);
+
+/** Most bit-planes for which opj_t1_decode_cblk_int16() can be used: the samples
+have one bit more, and their sign */
+#define OPJ_T1_INT16_BPS 14
+
+/**
+Decodes a code-block without style nor region of interest. Needs AVX2, and MSVC
+for x86-64.
+@param t1 T1 handle
+@param cblk The code-block
+@param orient Its subband
+@param p_manager the event manager
+@param dst Where the samples go, before the dequantization
+@param stride Samples from a row of dst to the next one
+*/
+OPJ_BOOL opj_t1_decode_cblk_int16(opj_t1_t* t1, opj_tcd_cblk_dec_t* cblk,
+                                  OPJ_UINT32 orient, opj_event_mgr_t *p_manager,
+                                  OPJ_INT16* dst, OPJ_SIZE_T stride);
 
 
 
