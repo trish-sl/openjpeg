@@ -225,6 +225,15 @@ typedef void (*opj_job_fn)(void* user_data, opj_tls_t* tls);
 OPJ_BOOL opj_thread_pool_submit_job(opj_thread_pool_t* tp, opj_job_fn job_fn,
                                     void* user_data);
 
+/** Submit a new job from a job that runs in the pool. Unlike
+ * opj_thread_pool_submit_job(), never waits for the queue to get shorter: with
+ * all the threads doing so, no job would end.
+ *
+ * @return OPJ_TRUE if the job was successfully submitted.
+ */
+OPJ_BOOL opj_thread_pool_submit_next_job(opj_thread_pool_t* tp,
+        opj_job_fn job_fn, void* user_data);
+
 /** Wait that no more than max_remaining_jobs jobs are remaining in the queue of
  * the thread pool. The aim of this function is to avoid submitting too many
  * jobs while the thread pool cannot cope fast enough with them, which would

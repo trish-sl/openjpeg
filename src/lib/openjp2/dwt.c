@@ -4041,14 +4041,6 @@ static void opj_v8dwt_decode(opj_v8dwt_t* OPJ_RESTRICT dwt)
 #endif
 }
 
-typedef struct {
-    opj_v8dwt_t h;
-    OPJ_UINT32 rw;
-    OPJ_UINT32 w;
-    OPJ_FLOAT32 * OPJ_RESTRICT aj;
-    OPJ_UINT32 nb_rows;
-} opj_dwt97_decode_h_job_t;
-
 /* Write back NB_ELTS_V8 rows of rw samples from the interleaved buffer */
 static void opj_v8dwt_store_h(const opj_v8_t* OPJ_RESTRICT wavelet,
                               OPJ_FLOAT32* OPJ_RESTRICT aj,
@@ -4092,307 +4084,294 @@ static void opj_v8dwt_store_h(const opj_v8_t* OPJ_RESTRICT wavelet,
     }
 }
 
-static void opj_dwt97_decode_h_func(void* user_data, opj_tls_t* tls)
+/* Horizontal pass of nb_rows rows of rw samples */
+static void opj_dwt97_decode_h_rows(opj_v8dwt_t* h,
+                                    OPJ_FLOAT32* OPJ_RESTRICT aj,
+                                    OPJ_UINT32 rw, OPJ_UINT32 w,
+                                    OPJ_UINT32 nb_rows)
 {
-    OPJ_UINT32 j;
-    opj_dwt97_decode_h_job_t* job;
-    OPJ_FLOAT32 * OPJ_RESTRICT aj;
-    OPJ_UINT32 w;
-    (void)tls;
+    OPJ_UINT32 j, k, l;
 
-    job = (opj_dwt97_decode_h_job_t*)user_data;
-    w = job->w;
+    for (j = 0; j + (NB_ELTS_V8 - 1) < nb_rows; j += NB_ELTS_V8) {
+        opj_v8dwt_interleave_h(h, aj, w, NB_ELTS_V8);
+        opj_v8dwt_decode(h);
+        opj_v8dwt_store_h(h->wavelet, aj, rw, w);
 
-    assert((job->nb_rows % NB_ELTS_V8) == 0);
-
-    aj = job->aj;
-    for (j = 0; j + NB_ELTS_V8 <= job->nb_rows; j += NB_ELTS_V8) {
-        opj_v8dwt_interleave_h(&job->h, aj, job->w, NB_ELTS_V8);
-        opj_v8dwt_decode(&job->h);
-        opj_v8dwt_store_h(job->h.wavelet, aj, job->rw, w);
-
-        aj += w * NB_ELTS_V8;
+        aj += (OPJ_SIZE_T)w * NB_ELTS_V8;
     }
-
-    opj_aligned_free(job->h.wavelet);
-    opj_free(job);
-}
-
-
-typedef struct {
-    opj_v8dwt_t v;
-    OPJ_UINT32 rh;
-    OPJ_UINT32 w;
-    OPJ_FLOAT32 * OPJ_RESTRICT aj;
-    OPJ_UINT32 nb_columns;
-} opj_dwt97_decode_v_job_t;
-
-static void opj_dwt97_decode_v_func(void* user_data, opj_tls_t* tls)
-{
-    OPJ_UINT32 j;
-    opj_dwt97_decode_v_job_t* job;
-    OPJ_FLOAT32 * OPJ_RESTRICT aj;
-    (void)tls;
-
-    job = (opj_dwt97_decode_v_job_t*)user_data;
-
-    assert((job->nb_columns % NB_ELTS_V8) == 0);
-
-    aj = job->aj;
-    for (j = 0; j + NB_ELTS_V8 <= job->nb_columns; j += NB_ELTS_V8) {
-        OPJ_UINT32 k;
-
-        opj_v8dwt_interleave_v(&job->v, aj, job->w, NB_ELTS_V8);
-        opj_v8dwt_decode(&job->v);
-
-        for (k = 0; k < job->rh; ++k) {
-            memcpy(&aj[k * (OPJ_SIZE_T)job->w], &job->v.wavelet[k],
-                   NB_ELTS_V8 * sizeof(OPJ_FLOAT32));
+    if (j < nb_rows) {
+        /* the transform also computes the unused rows */
+        memset(h->wavelet, 0, rw * sizeof(opj_v8_t));
+        opj_v8dwt_interleave_h(h, aj, w, nb_rows - j);
+        opj_v8dwt_decode(h);
+        for (k = 0; k < rw; k++) {
+            for (l = 0; l < nb_rows - j; l++) {
+                aj[k + (OPJ_SIZE_T)w * l] = h->wavelet[k].f[l];
+            }
         }
-        aj += NB_ELTS_V8;
     }
-
-    opj_aligned_free(job->v.wavelet);
-    opj_free(job);
 }
 
+/* Vertical pass of nb_columns columns of rh samples. v->wavelet has */
+/* NB_GROUPS_V8 buffers of stride elements */
+static void opj_dwt97_decode_v_columns(opj_v8dwt_t* v, OPJ_SIZE_T stride,
+                                       OPJ_FLOAT32* OPJ_RESTRICT aj,
+                                       OPJ_UINT32 rh, OPJ_UINT32 w,
+                                       OPJ_UINT32 nb_columns)
+{
+    opj_v8dwt_t vg = *v;
+    OPJ_UINT32 j, k, g;
+
+    /* NB_GROUPS_V8 groups of NB_ELTS_V8 columns at a time, so */
+    /* that whole cache lines of the tile are read and written */
+    for (j = nb_columns; j > (NB_GROUPS_V8 * NB_ELTS_V8 - 1);
+            j -= NB_GROUPS_V8 * NB_ELTS_V8) {
+        opj_v8dwt_interleave_v_groups(v, stride, aj, w);
+        for (g = 0; g < NB_GROUPS_V8; ++g) {
+            vg.wavelet = v->wavelet + g * stride;
+            opj_v8dwt_decode(&vg);
+        }
+
+        for (k = 0; k < rh; ++k) {
+            for (g = 0; g < NB_GROUPS_V8; ++g) {
+                memcpy(&aj[k * (OPJ_SIZE_T)w + g * NB_ELTS_V8],
+                       &v->wavelet[g * stride + k],
+                       NB_ELTS_V8 * sizeof(OPJ_FLOAT32));
+            }
+        }
+        aj += NB_GROUPS_V8 * NB_ELTS_V8;
+    }
+    while (j > 0) {
+        const OPJ_UINT32 n = opj_uint_min(j, NB_ELTS_V8);
+
+        if (n < NB_ELTS_V8) {
+            /* the transform also computes the unused columns */
+            memset(v->wavelet, 0, rh * sizeof(opj_v8_t));
+        }
+        opj_v8dwt_interleave_v(v, aj, w, n);
+        opj_v8dwt_decode(v);
+
+        for (k = 0; k < rh; ++k) {
+            memcpy(&aj[k * (OPJ_SIZE_T)w], &v->wavelet[k], n * sizeof(OPJ_FLOAT32));
+        }
+        aj += n;
+        j -= n;
+    }
+}
+
+/* Set up the transform of one dimension of a resolution level */
+static void opj_dwt97_set_level(opj_v8dwt_t* d, OPJ_INT32 prev0,
+                                OPJ_INT32 prev1, OPJ_INT32 cur0, OPJ_INT32 cur1)
+{
+    d->sn = prev1 - prev0;
+    d->dn = (cur1 - cur0) - d->sn;
+    d->cas = cur0 % 2;
+    d->win_l_x0 = 0;
+    d->win_l_x1 = (OPJ_UINT32)d->sn;
+    d->win_h_x0 = 0;
+    d->win_h_x1 = (OPJ_UINT32)d->dn;
+}
+
+/* Part of a pass of the level that computes resolution resno: count rows */
+/* (horizontal) or columns (vertical) from first on */
+static OPJ_BOOL opj_dwt97_decode_part(opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
+                                      OPJ_UINT32 resno, OPJ_BOOL vertical,
+                                      OPJ_UINT32 first, OPJ_UINT32 count)
+{
+    const opj_tcd_resolution_t* res = tilec->resolutions + resno;
+    const opj_tcd_resolution_t* full = tilec->resolutions +
+                                       tilec->minimum_num_resolutions - 1;
+    const OPJ_UINT32 w = (OPJ_UINT32)(full->x1 - full->x0);
+    const OPJ_UINT32 rw = (OPJ_UINT32)(res->x1 - res->x0);
+    const OPJ_UINT32 rh = (OPJ_UINT32)(res->y1 - res->y0);
+    const OPJ_SIZE_T len = vertical ? rh : rw;
+    OPJ_FLOAT32* data = (OPJ_FLOAT32*) tilec->data;
+    opj_v8dwt_t d;
+
+    if (len == 0 || count == 0) {
+        return OPJ_TRUE;
+    }
+    if (len > SIZE_MAX / (NB_GROUPS_V8 * sizeof(opj_v8_t))) {
+        return OPJ_FALSE;
+    }
+    d.wavelet = (opj_v8_t*) opj_aligned_malloc((vertical ? NB_GROUPS_V8 : 1) *
+                len * sizeof(opj_v8_t));
+    if (!d.wavelet) {
+        /* FIXME event manager error callback */
+        return OPJ_FALSE;
+    }
+    if (vertical) {
+        opj_dwt97_set_level(&d, res[-1].y0, res[-1].y1, res->y0, res->y1);
+        opj_dwt97_decode_v_columns(&d, len, data + first, rh, w, count);
+    } else {
+        opj_dwt97_set_level(&d, res[-1].x0, res[-1].x1, res->x0, res->x1);
+        opj_dwt97_decode_h_rows(&d, data + first * (OPJ_SIZE_T)w, rw, w, count);
+    }
+    opj_aligned_free(d.wavelet);
+    return OPJ_TRUE;
+}
 
 /* <summary>                             */
 /* Inverse 9-7 wavelet transform in 2-D. */
 /* </summary>                            */
 static
-OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
-                                opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
+OPJ_BOOL opj_dwt_decode_tile_97(opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
                                 OPJ_UINT32 numres)
 {
-    opj_v8dwt_t h;
-    opj_v8dwt_t v;
-    opj_v8dwt_t vg;
+    OPJ_UINT32 resno;
 
-    opj_tcd_resolution_t* res = tilec->resolutions;
-
-    OPJ_UINT32 rw = (OPJ_UINT32)(res->x1 -
-                                 res->x0);    /* width of the resolution level computed */
-    OPJ_UINT32 rh = (OPJ_UINT32)(res->y1 -
-                                 res->y0);    /* height of the resolution level computed */
-
-    OPJ_UINT32 w = (OPJ_UINT32)(tilec->resolutions[tilec->minimum_num_resolutions -
-                                                               1].x1 -
-                                tilec->resolutions[tilec->minimum_num_resolutions - 1].x0);
-
-    OPJ_SIZE_T l_data_size;
-    const int num_threads = opj_thread_pool_get_thread_count(tp);
-
-    if (numres == 1) {
-        return OPJ_TRUE;
-    }
-
-    l_data_size = opj_dwt_max_resolution(res, numres);
-    /* overflow check */
-    if (l_data_size > (SIZE_MAX / (NB_GROUPS_V8 * sizeof(opj_v8_t)))) {
-        /* FIXME event manager error callback */
-        return OPJ_FALSE;
-    }
-    /* NB_GROUPS_V8 times: the vertical pass does NB_GROUPS_V8 groups of */
-    /* columns at a time */
-    h.wavelet = (opj_v8_t*) opj_aligned_malloc(NB_GROUPS_V8 * l_data_size *
-                                               sizeof(opj_v8_t));
-    if (!h.wavelet) {
-        /* FIXME event manager error callback */
-        return OPJ_FALSE;
-    }
-    v.wavelet = h.wavelet;
-
-    while (--numres) {
-        OPJ_FLOAT32 * OPJ_RESTRICT aj = (OPJ_FLOAT32*) tilec->data;
-        OPJ_UINT32 j;
-
-        h.sn = (OPJ_INT32)rw;
-        v.sn = (OPJ_INT32)rh;
-
-        ++res;
-
-        rw = (OPJ_UINT32)(res->x1 -
-                          res->x0);   /* width of the resolution level computed */
-        rh = (OPJ_UINT32)(res->y1 -
-                          res->y0);   /* height of the resolution level computed */
-
-        h.dn = (OPJ_INT32)(rw - (OPJ_UINT32)h.sn);
-        h.cas = res->x0 % 2;
-
-        h.win_l_x0 = 0;
-        h.win_l_x1 = (OPJ_UINT32)h.sn;
-        h.win_h_x0 = 0;
-        h.win_h_x1 = (OPJ_UINT32)h.dn;
-
-        if (num_threads <= 1 || rh < 2 * NB_ELTS_V8) {
-            for (j = 0; j + (NB_ELTS_V8 - 1) < rh; j += NB_ELTS_V8) {
-                opj_v8dwt_interleave_h(&h, aj, w, NB_ELTS_V8);
-                opj_v8dwt_decode(&h);
-                opj_v8dwt_store_h(h.wavelet, aj, rw, w);
-
-                aj += w * NB_ELTS_V8;
-            }
-        } else {
-            OPJ_UINT32 num_jobs = (OPJ_UINT32)num_threads;
-            OPJ_UINT32 step_j;
-
-            if ((rh / NB_ELTS_V8) < num_jobs) {
-                num_jobs = rh / NB_ELTS_V8;
-            }
-            step_j = ((rh / num_jobs) / NB_ELTS_V8) * NB_ELTS_V8;
-            for (j = 0; j < num_jobs; j++) {
-                opj_dwt97_decode_h_job_t* job;
-
-                job = (opj_dwt97_decode_h_job_t*) opj_malloc(sizeof(opj_dwt97_decode_h_job_t));
-                if (!job) {
-                    opj_thread_pool_wait_completion(tp, 0);
-                    opj_aligned_free(h.wavelet);
-                    return OPJ_FALSE;
-                }
-                job->h.wavelet = (opj_v8_t*)opj_aligned_malloc(l_data_size * sizeof(opj_v8_t));
-                if (!job->h.wavelet) {
-                    opj_thread_pool_wait_completion(tp, 0);
-                    opj_free(job);
-                    opj_aligned_free(h.wavelet);
-                    return OPJ_FALSE;
-                }
-                job->h.dn = h.dn;
-                job->h.sn = h.sn;
-                job->h.cas = h.cas;
-                job->h.win_l_x0 = h.win_l_x0;
-                job->h.win_l_x1 = h.win_l_x1;
-                job->h.win_h_x0 = h.win_h_x0;
-                job->h.win_h_x1 = h.win_h_x1;
-                job->rw = rw;
-                job->w = w;
-                job->aj = aj;
-                job->nb_rows = (j + 1 == num_jobs) ? (rh & (OPJ_UINT32)~
-                                                      (NB_ELTS_V8 - 1)) - j * step_j : step_j;
-                aj += w * job->nb_rows;
-                opj_thread_pool_submit_job(tp, opj_dwt97_decode_h_func, job);
-            }
-            opj_thread_pool_wait_completion(tp, 0);
-            j = rh & (OPJ_UINT32)~(NB_ELTS_V8 - 1);
-        }
-
-        if (j < rh) {
-            OPJ_UINT32 k;
-            opj_v8dwt_interleave_h(&h, aj, w, rh - j);
-            opj_v8dwt_decode(&h);
-            for (k = 0; k < rw; k++) {
-                OPJ_UINT32 l;
-                for (l = 0; l < rh - j; l++) {
-                    aj[k + (OPJ_SIZE_T)w  * l ] = h.wavelet[k].f[l];
-                }
-            }
-        }
-
-        v.dn = (OPJ_INT32)(rh - (OPJ_UINT32)v.sn);
-        v.cas = res->y0 % 2;
-        v.win_l_x0 = 0;
-        v.win_l_x1 = (OPJ_UINT32)v.sn;
-        v.win_h_x0 = 0;
-        v.win_h_x1 = (OPJ_UINT32)v.dn;
-
-        aj = (OPJ_FLOAT32*) tilec->data;
-        if (num_threads <= 1 || rw < 2 * NB_ELTS_V8) {
-            /* NB_GROUPS_V8 groups of NB_ELTS_V8 columns at a time, so */
-            /* that whole cache lines of the tile are read and written */
-            vg = v;
-            for (j = rw; j > (NB_GROUPS_V8 * NB_ELTS_V8 - 1);
-                    j -= NB_GROUPS_V8 * NB_ELTS_V8) {
-                OPJ_UINT32 k, g;
-
-                opj_v8dwt_interleave_v_groups(&v, l_data_size, aj, w);
-                for (g = 0; g < NB_GROUPS_V8; ++g) {
-                    vg.wavelet = v.wavelet + g * l_data_size;
-                    opj_v8dwt_decode(&vg);
-                }
-
-                for (k = 0; k < rh; ++k) {
-                    for (g = 0; g < NB_GROUPS_V8; ++g) {
-                        memcpy(&aj[k * (OPJ_SIZE_T)w + g * NB_ELTS_V8],
-                               &v.wavelet[g * l_data_size + k],
-                               NB_ELTS_V8 * sizeof(OPJ_FLOAT32));
-                    }
-                }
-                aj += NB_GROUPS_V8 * NB_ELTS_V8;
-            }
-            for (; j > (NB_ELTS_V8 - 1); j -= NB_ELTS_V8) {
-                OPJ_UINT32 k;
-
-                opj_v8dwt_interleave_v(&v, aj, w, NB_ELTS_V8);
-                opj_v8dwt_decode(&v);
-
-                for (k = 0; k < rh; ++k) {
-                    memcpy(&aj[k * (OPJ_SIZE_T)w], &v.wavelet[k], NB_ELTS_V8 * sizeof(OPJ_FLOAT32));
-                }
-                aj += NB_ELTS_V8;
-            }
-        } else {
-            /* "bench_dwt -I" shows that scaling is poor, likely due to RAM
-                transfer being the limiting factor. So limit the number of
-                threads.
-             */
-            OPJ_UINT32 num_jobs = opj_uint_max((OPJ_UINT32)num_threads / 2, 2U);
-            OPJ_UINT32 step_j;
-
-            if ((rw / NB_ELTS_V8) < num_jobs) {
-                num_jobs = rw / NB_ELTS_V8;
-            }
-            step_j = ((rw / num_jobs) / NB_ELTS_V8) * NB_ELTS_V8;
-            for (j = 0; j < num_jobs; j++) {
-                opj_dwt97_decode_v_job_t* job;
-
-                job = (opj_dwt97_decode_v_job_t*) opj_malloc(sizeof(opj_dwt97_decode_v_job_t));
-                if (!job) {
-                    opj_thread_pool_wait_completion(tp, 0);
-                    opj_aligned_free(h.wavelet);
-                    return OPJ_FALSE;
-                }
-                job->v.wavelet = (opj_v8_t*)opj_aligned_malloc(l_data_size * sizeof(opj_v8_t));
-                if (!job->v.wavelet) {
-                    opj_thread_pool_wait_completion(tp, 0);
-                    opj_free(job);
-                    opj_aligned_free(h.wavelet);
-                    return OPJ_FALSE;
-                }
-                job->v.dn = v.dn;
-                job->v.sn = v.sn;
-                job->v.cas = v.cas;
-                job->v.win_l_x0 = v.win_l_x0;
-                job->v.win_l_x1 = v.win_l_x1;
-                job->v.win_h_x0 = v.win_h_x0;
-                job->v.win_h_x1 = v.win_h_x1;
-                job->rh = rh;
-                job->w = w;
-                job->aj = aj;
-                job->nb_columns = (j + 1 == num_jobs) ? (rw & (OPJ_UINT32)~
-                                  (NB_ELTS_V8 - 1)) - j * step_j : step_j;
-                aj += job->nb_columns;
-                opj_thread_pool_submit_job(tp, opj_dwt97_decode_v_func, job);
-            }
-            opj_thread_pool_wait_completion(tp, 0);
-        }
-
-        if (rw & (NB_ELTS_V8 - 1)) {
-            OPJ_UINT32 k;
-
-            j = rw & (NB_ELTS_V8 - 1);
-
-            opj_v8dwt_interleave_v(&v, aj, w, j);
-            opj_v8dwt_decode(&v);
-
-            for (k = 0; k < rh; ++k) {
-                memcpy(&aj[k * (OPJ_SIZE_T)w], &v.wavelet[k],
-                       (OPJ_SIZE_T)j * sizeof(OPJ_FLOAT32));
-            }
+    for (resno = 1; resno < numres; ++resno) {
+        const opj_tcd_resolution_t* res = tilec->resolutions + resno;
+        if (!opj_dwt97_decode_part(tilec, resno, OPJ_FALSE, 0,
+                                   (OPJ_UINT32)(res->y1 - res->y0)) ||
+                !opj_dwt97_decode_part(tilec, resno, OPJ_TRUE, 0,
+                                       (OPJ_UINT32)(res->x1 - res->x0))) {
+            return OPJ_FALSE;
         }
     }
-
-    opj_aligned_free(h.wavelet);
     return OPJ_TRUE;
+}
+
+/* With several threads, the thread that ends the last job of a stage (the */
+/* code-blocks, then each pass of each level) submits the next one, so the */
+/* threads don't wait for all the components to be at the same stage. */
+#define OPJ_DWT97_MAX_JOBS 32
+/* Levels up to this number of samples are not worth a job of their own */
+#define OPJ_DWT97_SMALL (128 * 128)
+
+typedef struct {
+    opj_dwt97_chain_t* chain;
+    OPJ_UINT32 first;
+    OPJ_UINT32 count;
+} opj_dwt97_job_t;
+
+struct opj_dwt97_chain {
+    opj_thread_pool_t* tp;
+    opj_tcd_tilecomp_t* tilec;
+    OPJ_UINT32 numres;
+    volatile OPJ_BOOL* pret;
+    opj_mutex_t* mutex;
+    OPJ_UINT32 pending;         /* jobs of the current stage, under mutex */
+    /* the current stage, set before its jobs are submitted */
+    OPJ_UINT32 resno;
+    OPJ_BOOL vertical;
+    opj_dwt97_job_t jobs[OPJ_DWT97_MAX_JOBS];
+};
+
+static void opj_dwt97_job_func(void* user_data, opj_tls_t* tls)
+{
+    opj_dwt97_job_t* job = (opj_dwt97_job_t*) user_data;
+    opj_dwt97_chain_t* chain = job->chain;
+    (void)tls;
+
+    if (*chain->pret && !opj_dwt97_decode_part(chain->tilec, chain->resno,
+            chain->vertical, job->first, job->count)) {
+        *chain->pret = OPJ_FALSE;
+    }
+    opj_dwt97_chain_job_done(chain);
+}
+
+static void opj_dwt97_chain_next_stage(opj_dwt97_chain_t* chain)
+{
+    const opj_tcd_resolution_t* res;
+    OPJ_UINT32 extent, step, num_jobs, i;
+
+    if (chain->resno == 0) {
+        /* All the code-blocks are decoded */
+        while (chain->resno + 1 < chain->numres) {
+            res = chain->tilec->resolutions + chain->resno + 1;
+            if ((OPJ_SIZE_T)(res->x1 - res->x0) * (OPJ_SIZE_T)(res->y1 - res->y0) >
+                    OPJ_DWT97_SMALL) {
+                break;
+            }
+            ++chain->resno;
+        }
+        if (*chain->pret &&
+                !opj_dwt_decode_tile_97(chain->tilec, chain->resno + 1)) {
+            *chain->pret = OPJ_FALSE;
+        }
+        chain->vertical = OPJ_TRUE;
+    }
+    if (chain->vertical) {
+        ++chain->resno;
+    }
+    chain->vertical = !chain->vertical;
+    if (chain->resno >= chain->numres || !*chain->pret) {
+        return;
+    }
+
+    res = chain->tilec->resolutions + chain->resno;
+    extent = (OPJ_UINT32)(chain->vertical ? res->x1 - res->x0 :
+                          res->y1 - res->y0);
+    num_jobs = opj_uint_min(OPJ_DWT97_MAX_JOBS,
+                            2U * (OPJ_UINT32)opj_thread_pool_get_thread_count(chain->tp));
+    /* Whole groups of columns or rows */
+    step = opj_uint_ceildiv(extent, num_jobs);
+    step = opj_uint_ceildiv(step, NB_GROUPS_V8 * NB_ELTS_V8) *
+           (NB_GROUPS_V8 * NB_ELTS_V8);
+    num_jobs = opj_uint_ceildiv(extent, step);
+
+    chain->pending = num_jobs;
+    for (i = 0; i < num_jobs; ++i) {
+        chain->jobs[i].chain = chain;
+        chain->jobs[i].first = i * step;
+        chain->jobs[i].count = opj_uint_min(step, extent - i * step);
+    }
+    /* The last job started can end the stage and reuse chain->jobs: num_jobs */
+    /* is local, and job 0 is kept for this thread, so that cannot happen */
+    /* before the loop is over */
+    for (i = 1; i < num_jobs; ++i) {
+        if (!opj_thread_pool_submit_next_job(chain->tp, opj_dwt97_job_func,
+                                             &chain->jobs[i])) {
+            opj_dwt97_job_func(&chain->jobs[i], NULL);
+        }
+    }
+    opj_dwt97_job_func(&chain->jobs[0], NULL);
+}
+
+opj_dwt97_chain_t* opj_dwt97_chain_create(opj_thread_pool_t* tp,
+        opj_tcd_tilecomp_t* tilec, OPJ_UINT32 numres, volatile OPJ_BOOL* pret)
+{
+    opj_dwt97_chain_t* chain = (opj_dwt97_chain_t*) opj_calloc(1, sizeof(*chain));
+    if (!chain) {
+        return NULL;
+    }
+    chain->mutex = opj_mutex_create();
+    if (!chain->mutex) {
+        opj_free(chain);
+        return NULL;
+    }
+    chain->tp = tp;
+    chain->tilec = tilec;
+    chain->numres = numres;
+    chain->pret = pret;
+    return chain;
+}
+
+void opj_dwt97_chain_add_job(opj_dwt97_chain_t* chain)
+{
+    opj_mutex_lock(chain->mutex);
+    ++chain->pending;
+    opj_mutex_unlock(chain->mutex);
+}
+
+void opj_dwt97_chain_job_done(opj_dwt97_chain_t* chain)
+{
+    OPJ_BOOL last;
+    opj_mutex_lock(chain->mutex);
+    last = --chain->pending == 0;
+    opj_mutex_unlock(chain->mutex);
+    if (last) {
+        opj_dwt97_chain_next_stage(chain);
+    }
+}
+
+void opj_dwt97_chain_destroy(opj_dwt97_chain_t* chain)
+{
+    if (chain) {
+        opj_mutex_destroy(chain->mutex);
+        opj_free(chain);
+    }
 }
 
 static
@@ -4635,7 +4614,7 @@ OPJ_BOOL opj_dwt_decode_real(opj_tcd_t *p_tcd,
                              OPJ_UINT32 numres)
 {
     if (p_tcd->whole_tile_decoding) {
-        return opj_dwt_decode_tile_97(p_tcd->thread_pool, tilec, numres);
+        return opj_dwt_decode_tile_97(tilec, numres);
     } else {
         return opj_dwt_decode_partial_97(tilec, numres);
     }

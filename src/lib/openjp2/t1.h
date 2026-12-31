@@ -238,6 +238,7 @@ Decode the code-blocks of a tile
 @param p_manager the event manager
 @param p_manager_mutex mutex for the event manager
 @param check_pterm whether PTERM correct termination should be checked
+@param dwt inverse DWT to start when the code-blocks are decoded, or NULL
 */
 void opj_t1_decode_cblks(opj_tcd_t* tcd,
                          volatile OPJ_BOOL* pret,
@@ -245,7 +246,8 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
                          opj_tccp_t* tccp,
                          opj_event_mgr_t *p_manager,
                          opj_mutex_t* p_manager_mutex,
-                         OPJ_BOOL check_pterm);
+                         OPJ_BOOL check_pterm,
+                         struct opj_dwt97_chain* dwt);
 
 
 

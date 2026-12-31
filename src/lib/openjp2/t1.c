@@ -1746,6 +1746,7 @@ typedef struct {
     opj_event_mgr_t *p_manager;
     opj_mutex_t* p_manager_mutex;
     OPJ_BOOL check_pterm;
+    opj_dwt97_chain_t* dwt;
 } opj_t1_cblk_decode_processing_job_t;
 
 static void opj_t1_destroy_wrapper(void* t1)
@@ -2076,13 +2077,23 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
 }
 
 
+static void opj_t1_clbl_decode_dwt_processor(void* user_data, opj_tls_t* tls)
+{
+    opj_dwt97_chain_t* dwt = ((opj_t1_cblk_decode_processing_job_t*)
+                              user_data)->dwt;
+    opj_t1_clbl_decode_processor(user_data, tls);
+    opj_dwt97_chain_job_done(dwt);
+}
+
+
 void opj_t1_decode_cblks(opj_tcd_t* tcd,
                          volatile OPJ_BOOL* pret,
                          opj_tcd_tilecomp_t* tilec,
                          opj_tccp_t* tccp,
                          opj_event_mgr_t *p_manager,
                          opj_mutex_t* p_manager_mutex,
-                         OPJ_BOOL check_pterm
+                         OPJ_BOOL check_pterm,
+                         opj_dwt97_chain_t* dwt
                         )
 {
     opj_thread_pool_t* tp = tcd->thread_pool;
@@ -2183,7 +2194,17 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
                     job->p_manager = p_manager;
                     job->check_pterm = check_pterm;
                     job->mustuse_cblkdatabuffer = opj_thread_pool_get_thread_count(tp) > 1;
-                    opj_thread_pool_submit_job(tp, opj_t1_clbl_decode_processor, job);
+                    job->dwt = dwt;
+                    if (dwt) {
+                        opj_dwt97_chain_add_job(dwt);
+                    }
+                    if (!opj_thread_pool_submit_job(tp, dwt ?
+                                                    opj_t1_clbl_decode_dwt_processor :
+                                                    opj_t1_clbl_decode_processor, job)) {
+                        opj_free(job);
+                        *pret = OPJ_FALSE;
+                        return;
+                    }
 #ifdef DEBUG_VERBOSE
                     codeblocks_decoded ++;
 #endif

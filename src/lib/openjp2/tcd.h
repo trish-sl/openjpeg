@@ -225,6 +225,11 @@ typedef struct opj_tcd_tilecomp {
 
     /* number of pixels */
     OPJ_SIZE_T numpix;
+
+    /* inverse DWT that follows the code-blocks by itself. Only used in opj_tcd_t1_decode() */
+    struct opj_dwt97_chain *dwt_chain;
+    /* whether it did, so that opj_tcd_dwt_decode() has nothing to do */
+    OPJ_BOOL dwt_done;
 } opj_tcd_tilecomp_t;
 
 

@@ -100,6 +100,23 @@ OPJ_BOOL opj_dwt_decode_real(opj_tcd_t *p_tcd,
                              OPJ_UINT32 numres);
 
 /**
+Inverse 9-7 transform of a whole tile-component that starts by itself, on the
+threads of a pool, when the jobs that decode its code-blocks are over. Only for
+pools with threads. Done once the pool has no job left.
+*/
+typedef struct opj_dwt97_chain opj_dwt97_chain_t;
+
+/** *pret is set to OPJ_FALSE on failure, and stops the transform if it is */
+opj_dwt97_chain_t* opj_dwt97_chain_create(opj_thread_pool_t* tp,
+        opj_tcd_tilecomp_t* tilec, OPJ_UINT32 numres, volatile OPJ_BOOL* pret);
+/** One more job to wait for */
+void opj_dwt97_chain_add_job(opj_dwt97_chain_t* chain);
+/** One of them is over: the last one starts the transform */
+void opj_dwt97_chain_job_done(opj_dwt97_chain_t* chain);
+/** To call when the pool has no job left */
+void opj_dwt97_chain_destroy(opj_dwt97_chain_t* chain);
+
+/**
 Get the norm of a wavelet function of a subband at a specified level for the irreversible 9-7 DWT
 @param level Level of the wavelet function
 @param orient Band of the wavelet function

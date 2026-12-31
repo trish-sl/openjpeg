@@ -186,11 +186,10 @@ refill_done:
     mov     qword ptr [r12 + S_BP], r15
     ret
 
-; Decodes a decision with the context at r12 + r13, into ebp
-; clobbers rax, rcx, rdx, r15
-MQ_DECODE macro
-    local filled
-    mov     rax, qword ptr [r12 + r13]
+; Decodes a decision with the state rax, into ebp. Then rdx is the new state, and
+; MQ_RENORM must follow, with r15 kept
+; clobbers rax, rcx
+MQ_DECODE_STATE macro
     mov     rdx, qword ptr [r12 + S_QMASK]
     and     rdx, rax                    ; qeval
     sub     r8, rdx
@@ -210,9 +209,14 @@ MQ_DECODE macro
     cmovnz  rdx, rcx
     test    r15, r15
     cmovs   rdx, rax                    ; same state without renormalization
-    mov     qword ptr [r12 + r13], rdx
     shr     eax, 16
     xor     ebp, eax
+endm
+
+; Renormalizes A, from r15, and C
+; clobbers rax, rcx, rdx, r15
+MQ_RENORM macro
+    local filled
     lzcnt   rax, r15
     shlx    r8, r15, rax
     shlx    r9, r9, rax
@@ -220,6 +224,15 @@ MQ_DECODE macro
     jns     filled
     call    mq_refill
 filled:
+endm
+
+; Decodes a decision with the context at r12 + r13, into ebp
+; clobbers rax, rcx, rdx, r15
+MQ_DECODE macro
+    mov     rax, qword ptr [r12 + r13]
+    MQ_DECODE_STATE
+    mov     qword ptr [r12 + r13], rdx
+    MQ_RENORM
 endm
 
 ; The sample r14 becomes significant: updates S_NS and the flags of its neighbours.
@@ -483,6 +496,10 @@ ref_word:
     mov     qword ptr [r12 + S_G], rcx
     mov     rsi, qword ptr [r12 + rcx + S_M1]
     mov     rdi, qword ptr [r12 + rcx + S_M2]
+    mov     rax, rsi
+    or      rax, rdi
+    andn    rax, rax, rbx
+    jz      ref_fast                    ; no sample with context 0
     xor     eax, eax
     mov     qword ptr [r12 + S_V], rax
     align   16
@@ -500,6 +517,7 @@ ref_loop:
     or      qword ptr [r12 + S_V], rbp
     test    rbx, rbx
     jnz     ref_loop
+ref_word_decoded:
     ; data += (decision ^ (data < 0)) ? poshalf : -poshalf
     mov     rcx, qword ptr [r12 + S_G]
     mov     rdi, qword ptr [r12 + S_DATA]
@@ -540,6 +558,33 @@ ref_word_empty:
 ref_next_stripe:
     NEXT_STRIPE ref_stripe
     EPILOG
+    ; As ref_loop, with the states of the contexts 1 and 2 in r11 and r13: a
+    ; state is most often used again by the next sample, that would wait for it
+    ; to go through memory. rsi: the decisions
+ref_fast:
+    mov     r11, qword ptr [r12 + C_MAG + 8]
+    mov     r13, qword ptr [r12 + C_MAG + 16]
+    xor     esi, esi
+    align   16
+ref_fast_loop:
+    tzcnt   r14, rbx
+    blsr    rbx, rbx
+    bt      rdi, r14
+    mov     rax, r11
+    cmovc   rax, r13
+    MQ_DECODE_STATE
+    bt      rdi, r14
+    cmovc   r13, rdx
+    cmovnc  r11, rdx
+    MQ_RENORM
+    shlx    rbp, rbp, r14
+    or      rsi, rbp
+    test    rbx, rbx
+    jnz     ref_fast_loop
+    mov     qword ptr [r12 + C_MAG + 8], r11
+    mov     qword ptr [r12 + C_MAG + 16], r13
+    mov     qword ptr [r12 + S_V], rsi
+    jmp     ref_word_decoded
 ref_sparse:
     mov     rbx, qword ptr [r12 + rcx + S_M0]
     mov     r13, qword ptr [r12 + S_V]
